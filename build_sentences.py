@@ -13,7 +13,7 @@ import torch
 from tqdm import tqdm
 
 from dataset import CSQADataset, collate_fn, prepad_tensors_with_start_tokens
-from model import CARTON
+from model import build_model
 from utils import Predictor, AverageMeter, MultiTaskAcc, MultiTaskAccTorchmetrics, MultiTaskRecTorchmetrics
 
 from constants import DEVICE, LOGICAL_FORM, COREF, NER, INPUT, PREDICATE_POINTER, TYPE_POINTER, ROOT_PATH
@@ -156,6 +156,8 @@ if __name__ == "__main__":
     save_path = ROOT_PATH.joinpath(args.path_inference).joinpath(args.name)
     print(f"BATCH SIZE: {args.batch_size}")
     print(f"results will be saved to `{save_path}`.")
+    if args.model_name != "cartonner":
+        raise ValueError("build_sentences requires the CARTONNER architecture with NER/COREF outputs.")
 
     # load data
     dataset = CSQADataset(args, splits=('test', ))  # assuming we already have the correct vocab cache from all splits!
@@ -171,7 +173,11 @@ if __name__ == "__main__":
     pad = {k: v.stoi["[PAD]"] for k, v in vocabs.items() if k != "id"}
     num_classes = {k: len(v) for k, v in vocabs.items() if k != "id"}
 
-    model = CARTON(vocabs, DEVICE).to(DEVICE)
+    model = build_model(args.model_name, vocabs, DEVICE).to(DEVICE)
+    active_modules = model.output_modules
+    required_modules = {LOGICAL_FORM, NER, COREF, PREDICATE_POINTER, TYPE_POINTER}
+    if not required_modules.issubset(set(active_modules)):
+        raise ValueError("Selected model does not output all modules needed for sentence reconstruction.")
     print(f"=> loading checkpoint '{args.model_path}'")
     checkpoint = torch.load(f'{ROOT_PATH}/{args.model_path}', encoding='latin1', map_location=DEVICE)
     args.start_epoch = checkpoint['epoch']
@@ -189,7 +195,10 @@ if __name__ == "__main__":
 
                 # infer predictions from model
                 for j in range(logical_form.shape[1] - 1):
-                    output = model(batch.input, tg_lf)  # dict
+                    if getattr(model, "requires_entity_pointer", False):
+                        output = model(batch.input, tg_lf, batch.entity_pointer)  # dict
+                    else:
+                        output = model(batch.input, tg_lf)  # dict
 
                     pred = torch.argmax(output[LOGICAL_FORM], dim=1).view(args.batch_size, -1)
                     # print(f"pred[{j}]: {pred.shape}")
@@ -197,19 +206,21 @@ if __name__ == "__main__":
                     # print(f"tg_lf[{j}]: {tg_lf}")
                 # print(f"tg_lf: {tg_lf.shape} | lf: {logical_form.shape} | pred: {pred.shape}")
                 preds = {
-                    k: torch.argmax(output[k], dim=1).view(args.batch_size, -1) for k in [LOGICAL_FORM, NER,
-                                                                                          COREF, PREDICATE_POINTER,
-                                                                                          TYPE_POINTER]
+                    k: torch.argmax(output[k], dim=1).view(args.batch_size, -1) for k in active_modules
                 }
 
                 # get labels from data
-                target = {
-                    LOGICAL_FORM: logical_form[:, 1:].contiguous().view(args.batch_size, -1),
-                    NER: batch.ner.contiguous().view(args.batch_size, -1),
-                    COREF: batch.coref.contiguous().view(args.batch_size, -1),
-                    PREDICATE_POINTER: predicate_t[:, 1:].contiguous().view(args.batch_size, -1),
-                    TYPE_POINTER: type_t[:, 1:].contiguous().view(args.batch_size, -1),
-                }
+                target = {}
+                if LOGICAL_FORM in active_modules:
+                    target[LOGICAL_FORM] = logical_form[:, 1:].contiguous().view(args.batch_size, -1)
+                if NER in active_modules:
+                    target[NER] = batch.ner.contiguous().view(args.batch_size, -1)
+                if COREF in active_modules:
+                    target[COREF] = batch.coref.contiguous().view(args.batch_size, -1)
+                if PREDICATE_POINTER in active_modules:
+                    target[PREDICATE_POINTER] = predicate_t[:, 1:].contiguous().view(args.batch_size, -1)
+                if TYPE_POINTER in active_modules:
+                    target[TYPE_POINTER] = type_t[:, 1:].contiguous().view(args.batch_size, -1)
 
                 # Convert batches of tensors to lists
                 i_decoded = [[vocabs[INPUT].itos[tok] for tok in sample if tok != pad[INPUT]] for sample in batch.input]

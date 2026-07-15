@@ -27,6 +27,19 @@ args = parse_and_get_args()
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.DEBUG)
 
+
+def module_to_vocab_name(module_name: str) -> str:
+    """Map output module names to the vocabulary name used in vocabs dict."""
+    return ENTITY if module_name == ENTITY_POINTER else module_name
+
+
+def build_pad_dict(vocabs: dict, module_names):
+    return {mn: vocabs[module_to_vocab_name(mn)].stoi[PAD_TOKEN] for mn in module_names}
+
+
+def build_num_class_dict(vocabs: dict, module_names):
+    return {mn: len(vocabs[module_to_vocab_name(mn)]) for mn in module_names}
+
 class NoamOpt:
     "Optim wrapper that implements rate."
     def __init__(self, optimizer, model_size=args.emb_dim, factor=args.factor, warmup=args.warmup):
@@ -86,6 +99,9 @@ class Predictor(object):
 
     def predict(self, input):
         """Perform prediction on given input example"""
+        if getattr(self.model, "requires_entity_pointer", False):
+            raise ValueError("Predictor does not support models that require entity candidates (e.g., CARTON).")
+
         self.model.eval()
         model_out = {}
 
@@ -97,11 +113,14 @@ class Predictor(object):
         with torch.no_grad():
             # get ner, coref predictions
             encoder_step = self.model._predict_encoder(src_tensor)
-            # TODO: encoder_step contains [encoder_out, ner_out, coref_out]
-            encoder_out = encoder_step[ENCODER_OUT]  # FIXME compatibility with CARTON
+            encoder_out = encoder_step[ENCODER_OUT]
             encoder_ctx = encoder_out[:, -1, :]  # TODO: check this
-            ner_out = encoder_step[NER].argmax(1).tolist()
-            coref_out = encoder_step[COREF].argmax(1).tolist()
+            ner_out = encoder_step.get(NER)
+            if ner_out is not None:
+                ner_out = ner_out.argmax(1).tolist()
+            coref_out = encoder_step.get(COREF)
+            if coref_out is not None:
+                coref_out = coref_out.argmax(1).tolist()
 
             # get logical form, predicate and type prediction
             lf_out = [self.vocabs[LOGICAL_FORM].stoi[START_TOKEN]]
@@ -130,8 +149,10 @@ class Predictor(object):
 
         # translate top predictions into vocab tokens
         model_out[LOGICAL_FORM] = [self.vocabs[LOGICAL_FORM].itos[i] for i in lf_out][1:]
-        model_out[NER] = [self.vocabs[NER].itos[i] for i in ner_out][1:-1]
-        model_out[COREF] = [self.vocabs[COREF].itos[i] for i in coref_out][1:-1]
+        if ner_out is not None:
+            model_out[NER] = [self.vocabs[NER].itos[i] for i in ner_out][1:-1]
+        if coref_out is not None:
+            model_out[COREF] = [self.vocabs[COREF].itos[i] for i in coref_out][1:-1]
         model_out[PREDICATE_POINTER] = [self.vocabs[PREDICATE_POINTER].itos[i] for i in pd_out][1:]
         model_out[TYPE_POINTER] = [self.vocabs[TYPE_POINTER].itos[i] for i in tp_out][1:]
 
@@ -469,7 +490,9 @@ def rapidfuzz_query(query, filter_type, kg, res_size=50):
 
 
 def save_checkpoint(state: dict, experiment: str = ""):
-    filename = ROOT_PATH.joinpath(args.snapshots).joinpath(experiment).joinpath(f"{MODEL_NAME}_{experiment}_e{state[EPOCH]}_v{state[CURR_VAL]:.4f}_{args.task}.pth.tar")
+    model_label = getattr(args, "model_name", MODEL_NAME).upper()
+    filename = ROOT_PATH.joinpath(args.snapshots).joinpath(experiment).joinpath(
+        f"{model_label}_{experiment}_e{state[EPOCH]}_v{state[CURR_VAL]:.4f}_{args.task}.pth.tar")
     torch.save(state, filename)
 
 
@@ -503,33 +526,17 @@ class SingleTaskAccuracy(nn.Module):
 class MultiTaskAcc(nn.Module):
     """Multi Task Learning Accuracy Calculation"""
 
-    def __init__(self, device=DEVICE):
+    def __init__(self, device=DEVICE, module_names=(LOGICAL_FORM, NER, COREF, PREDICATE_POINTER, TYPE_POINTER)):
         super().__init__()
         self.device = device
-        self.lf_acc = SingleTaskAccuracy(self.device)
-        self.ner_acc = SingleTaskAccuracy(self.device)
-        self.coref_acc = SingleTaskAccuracy(self.device)
-        self.pp_acc = SingleTaskAccuracy(self.device)
-        self.tp_acc = SingleTaskAccuracy(self.device)
+        self.module_names = module_names
+        self.multi_acc = nn.ModuleDict({mn: SingleTaskAccuracy(self.device) for mn in self.module_names})
 
     def forward(self, output, target):
-        # micro-averaged accuracy
-        accs = torch.stack((
-            self.lf_acc(output[LOGICAL_FORM], target[LOGICAL_FORM]),
-            self.ner_acc(output[NER], target[NER]),
-            self.coref_acc(output[COREF], target[COREF]),
-            self.pp_acc(output[PREDICATE_POINTER], target[PREDICATE_POINTER]),
-            self.tp_acc(output[TYPE_POINTER], target[TYPE_POINTER]),
-        ))
-
-        return {
-            LOGICAL_FORM: accs[0],
-            NER: accs[1],
-            COREF: accs[2],
-            PREDICATE_POINTER: accs[3],
-            TYPE_POINTER: accs[4],
-            MULTITASK: accs.mean()
-        }
+        accs = torch.stack([self.multi_acc[mn](output[mn], target[mn]) for mn in self.module_names])
+        results = {mn: accs[i] for i, mn in enumerate(self.module_names)}
+        results[MULTITASK] = accs.mean()
+        return results
 
 
 class MultiTaskAccTorchmetrics(nn.Module):
@@ -630,36 +637,64 @@ def calc_class_weights(vocabs: dict[str: torchtext.vocab.Vocab]) -> dict[str: to
     return weights
 
 
+def construct_entity_target(id_batch, helper_data, vocabs, pad_to_length, device=DEVICE):
+    """Prepare entity pointer targets aligned with logical form length (including the prepended [START]/NA token)."""
+    ent_t = []
+    pad_idx = vocabs[ENTITY].stoi[PAD_TOKEN]
+    start_idx = vocabs[ENTITY].stoi[NA_TOKEN]
+
+    for idx in id_batch:
+        gold_seq = list(helper_data[ENTITY][GOLD][str(int(idx))])
+        gold_seq = [start_idx] + gold_seq
+        while len(gold_seq) < pad_to_length:
+            gold_seq.append(pad_idx)
+        if len(gold_seq) > pad_to_length:
+            gold_seq = gold_seq[:pad_to_length]
+        ent_t.append(torch.tensor(gold_seq))
+
+    return torch.stack(ent_t).to(device)
+
+
+def build_targets_for_modules(batch, helper_data, vocabs, lf_pad, predicate_t, type_t, active_modules, device=DEVICE):
+    target = {}
+    if LOGICAL_FORM in active_modules:
+        target[LOGICAL_FORM] = lf_pad[:, 1:].contiguous().view(-1)
+    if NER in active_modules:
+        target[NER] = batch.ner.contiguous().view(-1)
+    if COREF in active_modules:
+        target[COREF] = batch.coref.contiguous().view(-1)
+    if PREDICATE_POINTER in active_modules:
+        target[PREDICATE_POINTER] = predicate_t[:, 1:].contiguous().view(-1)
+    if TYPE_POINTER in active_modules:
+        target[TYPE_POINTER] = type_t[:, 1:].contiguous().view(-1)
+    if ENTITY_POINTER in active_modules:
+        entity_t = construct_entity_target(batch.id, helper_data, vocabs, lf_pad.shape[1], device=device)
+        target[ENTITY_POINTER] = entity_t[:, 1:].contiguous().view(-1)
+    return target
+
+
 class MultiTaskLoss(nn.Module):
     """Multi Task Learning Loss"""
-    def __init__(self, ignore_indices: dict, device=DEVICE, weights: dict = None):
+    def __init__(self, ignore_indices: dict, device=DEVICE, weights: dict = None,
+                 module_names=(LOGICAL_FORM, NER, COREF, PREDICATE_POINTER, TYPE_POINTER)):
         super().__init__()
-        if weights is None:
-            weights = {k: None for k in [LOGICAL_FORM, NER, COREF, PREDICATE_POINTER, TYPE_POINTER]}
-
         self.device = device
-        self.lf_loss = SingleTaskLoss(ignore_indices[LOGICAL_FORM], weight=weights[LOGICAL_FORM])
-        self.ner_loss = SingleTaskLoss(ignore_indices[NER], weight=weights[NER])
-        self.coref_loss = SingleTaskLoss(ignore_indices[COREF], weight=weights[COREF])
-        self.pred_pointer = SingleTaskLoss(ignore_indices[PREDICATE_POINTER], weight=weights[PREDICATE_POINTER])
-        self.type_pointer = SingleTaskLoss(ignore_indices[TYPE_POINTER], weight=weights[TYPE_POINTER])
+        self.module_names = module_names
+        if weights is None:
+            weights = {k: None for k in self.module_names}
 
-        # class weights (balancing)
-        self.weights = weights
+        self.task_losses = nn.ModuleDict({
+            mn: SingleTaskLoss(ignore_indices[mn], weight=weights.get(mn))
+            for mn in self.module_names
+        })
 
         # trained task weights
-        self.mml_emp = torch.Tensor([True, True, True, True, True])
-        self.log_vars = torch.nn.Parameter(torch.zeros(len(self.mml_emp)))  # so it actually learns to weight the losses
+        self.mml_emp = torch.ones(len(self.module_names))
+        self.log_vars = torch.nn.Parameter(torch.zeros(len(self.module_names)))  # so it actually learns to weight the losses
 
     def forward(self, output, target):
         # weighted loss
-        task_losses = torch.stack((
-            self.lf_loss(output[LOGICAL_FORM], target[LOGICAL_FORM]),
-            self.ner_loss(output[NER], target[NER]),
-            self.coref_loss(output[COREF], target[COREF]),
-            self.pred_pointer(output[PREDICATE_POINTER], target[PREDICATE_POINTER]),
-            self.type_pointer(output[TYPE_POINTER], target[TYPE_POINTER]),
-        ))
+        task_losses = torch.stack([self.task_losses[mn](output[mn], target[mn]) for mn in self.module_names])
 
         dtype = task_losses.dtype
         stds = (torch.exp(self.log_vars)**(1/2)).to(self.device).to(dtype)
@@ -667,14 +702,10 @@ class MultiTaskLoss(nn.Module):
 
         weighted_losses = weights * task_losses + torch.log(stds)
 
-        return {
-            LOGICAL_FORM: task_losses[0],
-            NER: task_losses[1],
-            COREF: task_losses[2],
-            PREDICATE_POINTER: task_losses[3],
-            TYPE_POINTER: task_losses[4],
-            MULTITASK: weighted_losses.mean()
-        }
+        results = {mn: task_losses[i] for i, mn in enumerate(self.module_names)}
+        results[MULTITASK] = weighted_losses.mean()
+
+        return results
 
 
 def init_weights(model):

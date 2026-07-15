@@ -11,7 +11,7 @@ import torch
 from transformers import BertTokenizer
 
 from dataset import CSQADataset, prepad_tensors_with_start_tokens, SingleInput
-from model import CARTON
+from model import build_model
 
 from constants import DEVICE, LOGICAL_FORM, COREF, NER, INPUT, PREDICATE_POINTER, TYPE_POINTER, ROOT_PATH
 from args import get_parser
@@ -157,12 +157,16 @@ if __name__ == "__main__":
     pad = {k: v.stoi["[PAD]"] for k, v in vocabs.items() if k != "id"}
     num_classes = {k: len(v) for k, v in vocabs.items() if k != "id"}
 
-    model = CARTON(vocabs, DEVICE).to(DEVICE)
-    model.eval()
+    if args.model_name != "cartonner":
+        raise ValueError("infer_one requires the CARTONNER architecture with NER/COREF outputs.")
+
+    model = build_model(args.model_name, vocabs, DEVICE).to(DEVICE)
+    active_modules = model.output_modules
     print(f"=> loading checkpoint '{args.model_path}'")
     checkpoint = torch.load(f'{ROOT_PATH}/{args.model_path}', encoding='latin1', map_location=DEVICE)
     args.start_epoch = checkpoint['epoch']
     model.load_state_dict(checkpoint['state_dict'])
+    model.eval()
     print(f"=> loaded checkpoint '{args.model_path}' (epoch {checkpoint['epoch']})")
 
     csv_path = ROOT_PATH.joinpath("csv").joinpath("infer_one")
@@ -191,7 +195,10 @@ if __name__ == "__main__":
 
             # infer predictions from model
             for j in range(max_lf_len):  # TODO: fix manual length setting
-                output = model(batch.input, tg_lf)  # dict
+                if getattr(model, "requires_entity_pointer", False):
+                    output = model(batch.input, tg_lf, batch.entity_pointer)  # dict
+                else:
+                    output = model(batch.input, tg_lf)  # dict
 
                 pred = torch.argmax(output[LOGICAL_FORM], dim=1).view(1, -1)
                 # print(f"pred[{j}]: {pred.shape}")
@@ -199,9 +206,7 @@ if __name__ == "__main__":
                 # print(f"tg_lf[{j}]: {tg_lf}")
             # print(f"tg_lf: {tg_lf.shape} | lf: {logical_form.shape} | pred: {pred.shape}")
             preds = {
-                k: torch.argmax(output[k], dim=1).view(1, -1) for k in [LOGICAL_FORM, NER,
-                                                                               COREF, PREDICATE_POINTER,
-                                                                               TYPE_POINTER]
+                k: torch.argmax(output[k], dim=1).view(1, -1) for k in active_modules
             }
 
             # Convert batches of tensors to lists

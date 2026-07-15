@@ -8,6 +8,8 @@ ROOT_PATH = Path(os.path.dirname(__file__))
 
 LOGS_PATH = ROOT_PATH.joinpath("logs")  # default path for logfiles
 LOGS_PATH.mkdir(parents=True, exist_ok=True)
+DEFAULT_ENTITY_EMBEDDING_PATH = ROOT_PATH.joinpath("knowledge_graph").joinpath("entity_embeddings.jsonl")
+EMB_LABEL_DICT_PATH = ROOT_PATH.joinpath("knowledge_graph").joinpath("index_ent_dict_no_merge.json")
 
 ENTITY_SEPARATOR_FOR_NEW_DATASETS = "<&SEP>"  # legacy " | "
 
@@ -58,11 +60,6 @@ class QuestionTypes(Enum):
 class InferencePartition(Enum):
     TEST = 'test'
     VAL = 'val'
-
-
-class Passwords(Enum):
-    NOTEBOOK = 'hZiYNU+ye9izCApoff-v'
-    FREYA = '1jceIiR5k6JlmSyDpNwK'
 
 
 class QA2DModelChoices(Enum):

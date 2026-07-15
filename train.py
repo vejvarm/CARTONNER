@@ -7,12 +7,13 @@ import numpy as np
 import torch.optim
 from tqdm import tqdm
 
-from model import CARTON
+from model import build_model
 from dataset import CSQADataset, collate_fn, prepad_tensors_with_start_tokens
 from torch.utils.data import DataLoader, SequentialSampler, BatchSampler, RandomSampler
 from torch.utils.tensorboard import SummaryWriter
 from utils import (NoamOpt, AverageMeter, MultiTaskLoss, save_checkpoint, init_weights,
-                   MultiTaskAccTorchmetrics, calc_class_weights)
+                   MultiTaskAccTorchmetrics, calc_class_weights, build_targets_for_modules,
+                   build_pad_dict, build_num_class_dict, module_to_vocab_name)
 
 from helpers import setup_logger
 from constants import *
@@ -26,7 +27,7 @@ LOGDIR.mkdir(exist_ok=True, parents=True)
 # set LOGGER
 LOGGER = setup_logger(__name__,
                       loglevel=logging.INFO,
-                      handlers=[logging.FileHandler(LOGDIR.joinpath(f"{MODEL_NAME}_{args.name}_train_{args.task}.log"), 'w'),
+                      handlers=[logging.FileHandler(LOGDIR.joinpath(f"{args.model_name.upper()}_{args.name}_train_{args.task}.log"), 'w'),
                                 logging.StreamHandler()])
 
 # set a seed value
@@ -49,21 +50,25 @@ def main():
     vocabs = dataset.build_vocabs(args.stream_data)
 
     # load model
-    model = CARTON(vocabs, DEVICE).to(DEVICE)
+    model = build_model(args.model_name, vocabs, DEVICE).to(DEVICE)
+    active_modules = model.output_modules
+    LOGGER.info(f"Using architecture: {args.model_name}")
 
     # initialize model weights
     init_weights(model)
 
-    LOGGER.info(f"Model: `{MODEL_NAME}`, Experiment: `{args.name}`")
+    LOGGER.info(f"Model: `{args.model_name}`, Experiment: `{args.name}`")
     LOGGER.info(f'The model has {sum(p.numel() for p in model.parameters() if p.requires_grad):,} trainable parameters')
 
     # define loss function (criterion)
-    ignore_indices = {task: vocabs[task].stoi[PAD_TOKEN] for task in vocabs.keys() if task != ID}
+    ignore_indices = {task: vocabs[module_to_vocab_name(task)].stoi[PAD_TOKEN] for task in active_modules}
     class_weight_dict = None
     if args.weighted_loss:
-        class_weight_dict = calc_class_weights(vocabs)
+        class_weights = calc_class_weights(vocabs)
+        class_weight_dict = {task: class_weights[module_to_vocab_name(task)] for task in active_modules}
 
-    criterion = MultiTaskLoss(ignore_indices=ignore_indices, device=DEVICE, weights=class_weight_dict)
+    criterion = MultiTaskLoss(ignore_indices=ignore_indices, device=DEVICE,
+                              weights=class_weight_dict, module_names=active_modules)
 
     # define optimizer
     optimizer = NoamOpt(torch.optim.Adam(model.parameters(), lr=0, betas=(0.9, 0.98), eps=1e-9))
@@ -168,6 +173,7 @@ def main():
 def train(train_loader, model, vocabs, helper_data, criterion, optimizer, epoch):
     batch_time = AverageMeter()
     losses = AverageMeter()
+    active_modules = model.output_modules
     # total_batches = len(train_loader.dataset)//args.batch_size
     total_batches = (len(train_loader.dataset) + args.batch_size - 1) // args.batch_size
     # switch to train mode
@@ -179,16 +185,20 @@ def train(train_loader, model, vocabs, helper_data, criterion, optimizer, epoch)
         for i, batch in enumerate(train_loader):
             # get inputs
             input = batch.input
-            ner = batch.ner
-            coref = batch.coref
 
             # pad first position of Decoder output with `[START]` token and PP and TP with `NA` token
             logical_form, predicate_t, type_t = prepad_tensors_with_start_tokens(batch, vocabs, device=DEVICE)
 
             # compute output
-            output = model(input, logical_form[:, :-1])
-            LOGGER.debug(f'output[NER] in train: ({output[NER].shape}) {output[NER]}')
-            LOGGER.debug(f'output[COREF] in train: ({output[COREF].shape}) {output[COREF]}')
+            decoder_input = logical_form[:, :-1]
+            if getattr(model, "requires_entity_pointer", False):
+                output = model(input, decoder_input, batch.entity_pointer)
+            else:
+                output = model(input, decoder_input)
+            if NER in active_modules:
+                LOGGER.debug(f'output[NER] in train: ({output[NER].shape}) {output[NER]}')
+            if COREF in active_modules:
+                LOGGER.debug(f'output[COREF] in train: ({output[COREF].shape}) {output[COREF]}')
 
             # ner_out = output[NER].detach().argmax(1).tolist()
             # LOGGER.debug(f'ner_out in train: ({len(ner_out)}) {ner_out}')
@@ -199,16 +209,13 @@ def train(train_loader, model, vocabs, helper_data, criterion, optimizer, epoch)
             # LOGGER.debug(f'ner_indices in train: ({len(ner_indices)}) {ner_indices}')
 
             # prepare targets
-            target = {
-                LOGICAL_FORM: logical_form[:, 1:].contiguous().view(-1),
-                NER: ner.contiguous().view(-1),
-                COREF: coref.contiguous().view(-1),
-                PREDICATE_POINTER: predicate_t[:, 1:].contiguous().view(-1),
-                TYPE_POINTER: type_t[:, 1:].contiguous().view(-1),
-            }
+            target = build_targets_for_modules(batch, helper_data, vocabs, logical_form, predicate_t, type_t,
+                                               active_modules, device=DEVICE)
 
             # compute and retrieve specific loss based on args.task
-            loss = criterion(output, target)[args.task]
+            loss_dict = criterion(output, target)
+            task_key = args.task if args.task in loss_dict else MULTITASK
+            loss = loss_dict[task_key]
 
             # record loss
             losses.update(loss.detach(), input.size(0))
@@ -237,22 +244,15 @@ def train(train_loader, model, vocabs, helper_data, criterion, optimizer, epoch)
 
 def validate(val_loader, model, vocabs, helper_data, criterion):
     losses = AverageMeter()
+    active_modules = model.output_modules
+    loss_meters = {mn: AverageMeter() for mn in active_modules}
+    metrics_modules = [mn for mn in active_modules if mn != ENTITY_POINTER]
 
-    # record individual losses
-    losses_lf = AverageMeter()
-    losses_ner = AverageMeter()
-    losses_coref = AverageMeter()
-    losses_pred = AverageMeter()
-    losses_type = AverageMeter()
-
-    pad = {k: v.stoi["[PAD]"] for k, v in vocabs.items() if k != "id"}
-    num_classes = {k: len(v) for k, v in vocabs.items() if k != "id"}
-    acc_calculator = MultiTaskAccTorchmetrics(num_classes, pads=pad, device=DEVICE, averaging_types='micro')  # !we use 'micro' to NOT bloat up classes, which don't have much samples (that would be useful for training)
-    accuracies = {LOGICAL_FORM: AverageMeter(),
-                  NER: AverageMeter(),
-                  COREF: AverageMeter(),
-                  PREDICATE_POINTER: AverageMeter(),
-                  TYPE_POINTER: AverageMeter()}
+    pad = build_pad_dict(vocabs, metrics_modules)
+    num_classes = build_num_class_dict(vocabs, metrics_modules)
+    acc_calculator = MultiTaskAccTorchmetrics(num_classes, pads=pad, device=DEVICE, averaging_types='micro',
+                                              module_names=metrics_modules)  # micro to avoid class imbalance
+    accuracies = {mn: AverageMeter() for mn in metrics_modules}
 
     # switch to evaluate mode
     model.eval()
@@ -261,55 +261,40 @@ def validate(val_loader, model, vocabs, helper_data, criterion):
         for _, batch in tqdm(enumerate(val_loader), desc="\tvalidation", total=len(val_loader)):
             # get inputs
             input = batch.input
-            ner = batch.ner
-            coref = batch.coref
-
             logical_form, predicate_t, type_t = prepad_tensors_with_start_tokens(batch, vocabs, device=DEVICE)
 
             # compute output
-            output = model(input, logical_form[:, :-1])
+            decoder_input = logical_form[:, :-1]
+            if getattr(model, "requires_entity_pointer", False):
+                output = model(input, decoder_input, batch.entity_pointer)
+            else:
+                output = model(input, decoder_input)
 
             # prepare targets
-            target = {
-                LOGICAL_FORM: logical_form[:, 1:].contiguous().view(-1),  # reshapes into one long 1d vector
-                NER: ner.contiguous().view(-1),
-                COREF: coref.contiguous().view(-1),
-                PREDICATE_POINTER: predicate_t[:, 1:].contiguous().view(-1),
-                TYPE_POINTER: type_t[:, 1:].contiguous().view(-1),
-            }
+            target = build_targets_for_modules(batch, helper_data, vocabs, logical_form, predicate_t, type_t,
+                                               active_modules, device=DEVICE)
 
             # compute loss
             loss_dict = criterion(output, target)
-            loss = loss_dict[args.task]
-
-            # compute individual losses
-            loss_lf = loss_dict[LOGICAL_FORM]
-            loss_ner = loss_dict[NER]
-            loss_coref = loss_dict[COREF]
-            loss_pred = loss_dict[PREDICATE_POINTER]
-            loss_type = loss_dict[TYPE_POINTER]
+            task_key = args.task if args.task in loss_dict else MULTITASK
+            loss = loss_dict[task_key]
 
             # record loss
             losses.update(loss.detach(), input.size(0))
-
-            # record individual losses
-            losses_lf.update(loss_lf.detach(), input.size(0))
-            losses_ner.update(loss_ner.detach(), input.size(0))
-            losses_coref.update(loss_coref.detach(), input.size(0))
-            losses_pred.update(loss_pred.detach(), input.size(0))
-            losses_type.update(loss_type.detach(), input.size(0))
+            for mn in active_modules:
+                loss_meters[mn].update(loss_dict[mn].detach(), input.size(0))
 
             # compute accuracies
-            accs = acc_calculator(output, target)
-            for name, meter in accuracies.items():
-                meter.update(accs[name])
+            if metrics_modules:
+                accs = acc_calculator(output, target)
+                for name, meter in accuracies.items():
+                    meter.update(accs[name])
 
     LOGGER.info("VALIDATION")
-    LOGGER.info(f"\tLoss:: LF: {losses_lf.avg:.4f} | NER: {losses_ner.avg:.4f} | COREF: {losses_coref.avg:.4f} | "
-                f"PRED: {losses_pred.avg:.4f} | TYPE: {losses_type.avg:.4f}")
-    LOGGER.info(f"\tAccuracy:: LF: {accuracies[LOGICAL_FORM].avg:.4f} | NER: {accuracies[NER].avg:.4f} | "
-                f"COREF: {accuracies[COREF].avg:.4f} | PRED: {accuracies[PREDICATE_POINTER].avg:.4f} | "
-                f"TYPE: {accuracies[TYPE_POINTER].avg:.4f}")
+    loss_summary = " | ".join([f"{mn}: {meter.avg:.4f}" for mn, meter in loss_meters.items()])
+    acc_summary = " | ".join([f"{mn}: {meter.avg:.4f}" for mn, meter in accuracies.items()]) if metrics_modules else "n/a"
+    LOGGER.info(f"\tLoss:: {loss_summary}")
+    LOGGER.info(f"\tAccuracy:: {acc_summary}")
     return losses.avg, accuracies
 
 

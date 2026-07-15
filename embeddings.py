@@ -10,7 +10,7 @@ from flair.data import Sentence
 from flair.embeddings import BertEmbeddings, DocumentPoolEmbeddings
 import random
 import json
-from constants import ROOT_PATH
+from constants import ROOT_PATH, DEFAULT_ENTITY_EMBEDDING_PATH
 
 # Set device
 torch.cuda.set_device(0)
@@ -19,7 +19,7 @@ flair.device = DEVICE
 
 
 class EmbeddingGenerator:
-    def __init__(self, emb_file_path: pathlib.Path = ROOT_PATH.joinpath("knowledge_graph").joinpath("entity_embeddings.jsonl")):
+    def __init__(self, emb_file_path: pathlib.Path = DEFAULT_ENTITY_EMBEDDING_PATH):
         """ to use call: (id, label, emb) = EmbeddingGenerator().add_entry(label)
         :param emb_file_path: path to jsonl file with entity ids and their embeddings (will make new if doesn't exist)
         """
@@ -29,6 +29,7 @@ class EmbeddingGenerator:
 
         # Load embedding dict from existing file or just make a new empty jsonl file
         self.id_emb, self.lab_id = self._load_database(self.emb_file_path)
+        self.id_lab = {v: k for k, v in self.lab_id.items()}
 
 
     def check_existance(self, label):
@@ -37,7 +38,7 @@ class EmbeddingGenerator:
         else:
             return False
 
-    def generate_embedding(self, label):
+    def _compute_label_embedding(self, label):
         # Create a Sentence object
         flair_sentence = Sentence(label)
 
@@ -45,9 +46,14 @@ class EmbeddingGenerator:
         self.bert.embed(flair_sentence)
         embedding = flair_sentence.embedding.detach().cpu().tolist()
 
-        # Generate a random ID
-        id = 'Q' + ''.join([str(random.randint(0, 9)) for _ in range(10)])
-        # TODO: use wikidata id instead of random?
+        return embedding
+
+    def generate_embedding(self, label, specific_id: str | None = None):
+        """Generate embedding for label and return (id, embedding). If specific_id is provided, it is used."""
+        embedding = self._compute_label_embedding(label)
+
+        # Generate a random ID when no specific one is provided
+        id = specific_id if specific_id is not None else 'Q' + ''.join([str(random.randint(0, 9)) for _ in range(10)])
 
         # Create and return a tuple
         return id, embedding
@@ -74,6 +80,21 @@ class EmbeddingGenerator:
         with db_file_path.open('a') as outfile:
             outfile.write(f"{json.dumps(id_lab_emb_tupl)}\n")
 
+    def embed_label_with_specific_id(self, id: str, label: str):
+        """Create or overwrite embedding for a given label under a specific (wikidata) ID."""
+        _, embedding = self.generate_embedding(label, specific_id=id)
+        # update dictionaries
+        self.id_emb[id] = embedding
+        self.lab_id[label] = id
+        self.id_lab[id] = label
+
+        # add entry to database
+        tupl = (id, label, embedding)
+        self._update_database(tupl, self.emb_file_path)
+
+        print(f"NEW ENTRY: {tupl[0]}: {tupl[1]}")  # DEBUG
+        return tupl
+
     def add_entry(self, label):
 
         # if it exists, return the existing entry
@@ -89,6 +110,7 @@ class EmbeddingGenerator:
         # update dictionaries
         self.id_emb[id] = embedding
         self.lab_id[label] = id
+        self.id_lab[id] = label
 
         # add entry to database
         tupl = (id, label, embedding)
@@ -97,6 +119,21 @@ class EmbeddingGenerator:
         print(f"NEW ENTRY: {tupl[0]}: {tupl[1]}")  # DEBUG
         return tupl
 
+    def get_embedding_by_id(self, id: str):
+        return self.id_emb.get(id, None)
+
+    def get_label_by_id(self, id: str):
+        return self.id_lab.get(id, None)
+
+    def get_id_by_label(self, label: str):
+        return self.lab_id.get(label, None)
+
+    def get_embedding_by_label(self, label: str):
+        id = self.get_id_by_label(label)
+        if id is not None:
+            return self.get_embedding_by_id(id)
+        else:
+            return None
 
 def test_embedding_generator():
     # Create an EmbeddingGenerator object

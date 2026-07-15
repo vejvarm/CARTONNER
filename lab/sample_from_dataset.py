@@ -82,7 +82,7 @@ if __name__ == "__main__":
     main(parser.parse_args())
 
 # if __name__ == "__main__":
-#     csqa_dir = "/media/freya/kubuntu-data/PycharmProjects/CARTON/data/final/csqa"  # required
+#     csqa_dir = "/media/freya/kubuntu-data/PycharmProjects/CARTONNER/data/final/csqa"  # required
 #     csqa_d2t_dir = "/media/freya/kubuntu-data/datasets/CARTONNER/csqa-categorized"  # required
 #     target_dir = "/media/freya/kubuntu-data/datasets/CARTONNER/csqa-merged"  # required
 #     ratio = 0.2  # float from 0 to 1

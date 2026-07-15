@@ -10,12 +10,17 @@ from constants import *
 from args import parse_and_get_args
 args = parse_and_get_args()
 
+from embeddings import EmbeddingGenerator
 
-class CARTON(nn.Module):
+
+class CARTONNER(nn.Module):
+    output_modules = (LOGICAL_FORM, NER, COREF, PREDICATE_POINTER, TYPE_POINTER)
+
     def __init__(self, vocabs, device=DEVICE):
-        super(CARTON, self).__init__()
+        super(CARTONNER, self).__init__()
         self.vocabs = vocabs
         self.device = device
+        self.requires_entity_pointer = False
         self.encoder = Encoder(vocabs[INPUT], self.device)
         self.decoder = Decoder(vocabs[LOGICAL_FORM], self.device)
         self.ner = NerNet(len(vocabs[NER]))
@@ -170,6 +175,156 @@ class StackedPointerNetworks(nn.Module):
             PREDICATE_POINTER: self.predicate_pointer(x),
             TYPE_POINTER: self.type_pointer(x),
         }
+
+
+class LegacyPointerStack(nn.Module):
+    def __init__(self, vocab, device: str):
+        super(LegacyPointerStack, self).__init__()
+        self.device = device
+        self.kg_items = torch.tensor(list(vocab.stoi.values())).to(self.device)
+        self.embeddings = nn.Embedding(len(vocab), args.emb_dim)
+        self.dropout = nn.Dropout(args.dropout)
+        self.tahn = nn.Tanh()
+        self.flatten = Flatten()
+        self.linear_out = nn.Linear(args.emb_dim, 1)
+
+    def forward(self, x):
+        embed = self.embeddings(self.kg_items).unsqueeze(0)
+        x = x.expand(x.shape[0], x.shape[1], embed.shape[1], x.shape[-1])
+        x = x + embed.expand(x.shape[0], x.shape[1], embed.shape[1], embed.shape[-1])
+        x = self.tahn(x)
+        x = self.linear_out(x)
+        x = x.squeeze(-1)
+        x = self.flatten(x)
+
+        return x
+
+
+class EntityPointerStack(nn.Module):
+    def __init__(self, entity_vocab, device: str, emb_gen: EmbeddingGenerator = None):
+        super(EntityPointerStack, self).__init__()
+        self.device = device
+        self.emb_gen = emb_gen if emb_gen is not None else EmbeddingGenerator()
+        self.entity_vocab = entity_vocab.itos
+        self.emb_id_label_dict = json.load(EMB_LABEL_DICT_PATH.open("r"))
+        self.default_embedding = torch.zeros(args.bert_dim)
+        self.linear_in = nn.Linear(args.bert_dim, args.emb_dim)
+        self.dropout = nn.Dropout(args.dropout)
+        self.tahn = nn.Tanh()
+        self.flatten = Flatten()
+        self.linear_out = nn.Linear(args.emb_dim, 1)
+
+    def _prepare_batch(self, batch_entities):
+        batch_embed = []
+        for entities in batch_entities:
+            temp = []
+            for id in entities:
+                ent = self.entity_vocab[int(id)]
+                # Skip padding/NA with zero vectors
+                if ent in {PAD_TOKEN, NA_TOKEN}:
+                    temp.append(self.default_embedding)
+                    continue
+                vector = self.emb_gen.get_embedding_by_id(ent)
+                if vector is None:
+                    # Generate on the fly with the provided wikidata id
+                    # so `ent` is `entity wikidata id`
+                    ent_label = self.emb_gen.get_label_by_id(ent) or self.emb_id_label_dict.get(ent, {'label': ent})['label']
+                    # ent_label_dict is {'[id]': {'label': 'Jisaburō Ozawa', 'types': ['Q502895']}, ...}
+                    _, vector = self.emb_gen.generate_embedding(ent_label, specific_id=ent)
+                    # persist and update caches
+                    self.emb_gen.id_emb[ent] = vector
+                    self.emb_gen.lab_id[ent_label] = ent
+                    self.emb_gen.id_lab[ent] = ent_label
+                    self.emb_gen._update_database((ent, ent_label, vector), self.emb_gen.emb_file_path)
+
+                temp.append(torch.tensor(vector, dtype=torch.float))
+            batch_embed.append(torch.stack(temp))
+
+        return torch.stack(batch_embed)
+
+    def forward(self, x, batch_entities):
+        batch_embedding = self._prepare_batch(batch_entities).to(self.device)  # (bs, n_ent, 512)
+        embed = self.linear_in(batch_embedding).unsqueeze(1)  # (bs, 1, n_ent, 300)
+        x = x.expand(x.shape[0], x.shape[1], embed.shape[2], x.shape[-1])  # (bs, lf_actions, 1, 300)
+        x = x + embed.expand(x.shape[0], x.shape[1], embed.shape[2], embed.shape[-1])  # (bs, lf_actions, n_ent, 300)
+        x = self.tahn(x)
+        x = self.linear_out(x)  # (bs, lf_actions, n_ent, 1)
+        x = x.squeeze(-1)       # (bs, lf_actions, n_ent)
+        x = self.flatten(x)     # (bs*lf_actions, n_ent)
+
+        return x
+
+
+class StackedPointerNetworksWithEntity(nn.Module):
+    def __init__(self, predicate_vocab, type_vocab, entity_vocab, device: str):
+        super(StackedPointerNetworksWithEntity, self).__init__()
+        self.device = device
+        self.context_linear = nn.Linear(args.emb_dim * 2, args.emb_dim)
+        self.dropout = nn.Dropout(args.dropout)
+
+        self.emb_gen = EmbeddingGenerator()
+
+        self.predicate_pointer = LegacyPointerStack(predicate_vocab, device)
+        self.type_pointer = LegacyPointerStack(type_vocab, device)
+        self.entity_pointer = EntityPointerStack(entity_vocab, device, emb_gen=self.emb_gen)
+
+    def forward(self, encoder_ctx, decoder_h, batch_entities):
+        x = torch.cat([encoder_ctx.expand(decoder_h.shape), decoder_h], dim=-1)
+        x = self.context_linear(x).unsqueeze(2)
+        x = self.dropout(x)
+
+        return {
+            PREDICATE_POINTER: self.predicate_pointer(x),
+            TYPE_POINTER: self.type_pointer(x),
+            ENTITY_POINTER: self.entity_pointer(x, batch_entities)
+        }
+
+
+class CARTON(nn.Module):
+    output_modules = (LOGICAL_FORM, PREDICATE_POINTER, TYPE_POINTER, ENTITY_POINTER)
+
+    def __init__(self, vocabs, device=DEVICE):
+        super(CARTON, self).__init__()
+        self.vocabs = vocabs
+        self.device = device
+        self.requires_entity_pointer = True
+        self.encoder = Encoder(vocabs[INPUT], self.device)
+        self.decoder = Decoder(vocabs[LOGICAL_FORM], self.device)
+        self.stptr_net = StackedPointerNetworksWithEntity(vocabs[PREDICATE_POINTER],
+                                                          vocabs[TYPE_POINTER],
+                                                          vocabs[ENTITY],
+                                                          self.device)
+
+    def forward(self, src_tokens, trg_tokens, batch_entities):
+        encoder_out = self.encoder(src_tokens)
+        decoder_out, decoder_h = self.decoder(src_tokens, trg_tokens, encoder_out)
+        encoder_ctx = encoder_out[:, -1:, :]
+        stacked_pointer_out = self.stptr_net(encoder_ctx, decoder_h, batch_entities)
+
+        return {
+            LOGICAL_FORM: decoder_out,
+            PREDICATE_POINTER: stacked_pointer_out[PREDICATE_POINTER],
+            TYPE_POINTER: stacked_pointer_out[TYPE_POINTER],
+            ENTITY_POINTER: stacked_pointer_out[ENTITY_POINTER]
+        }
+
+    def _predict_encoder(self, src_tensor):
+        with torch.no_grad():
+            encoder_out = self.encoder(src_tensor)
+
+        return {
+            ENCODER_OUT: encoder_out,
+        }
+
+    def _predict_decoder(self, src_tokens, trg_tokens, encoder_out):
+        with torch.no_grad():
+            decoder_out, decoder_h = self.decoder(src_tokens, trg_tokens, encoder_out)
+            encoder_ctx = encoder_out[:, -1:, :]
+
+            return {
+                DECODER_OUT: decoder_out,
+                DECODER_H: decoder_h,
+            }
 
 
 class Encoder(nn.Module):
@@ -358,3 +513,20 @@ class PositionalEmbedding(nn.Module):
 
     def forward(self, x):
         return Variable(self.pos_embed[:, :x.size(1)], requires_grad=False)
+
+
+MODEL_REGISTRY = {
+    "carton": CARTON,
+    "cartonner": CARTONNER,
+}
+
+
+def get_model_class(name: str):
+    name = name.lower()
+    if name not in MODEL_REGISTRY:
+        raise ValueError(f"Unknown model architecture `{name}`. Available: {list(MODEL_REGISTRY.keys())}")
+    return MODEL_REGISTRY[name]
+
+
+def build_model(name: str, vocabs, device=DEVICE):
+    return get_model_class(name)(vocabs, device)

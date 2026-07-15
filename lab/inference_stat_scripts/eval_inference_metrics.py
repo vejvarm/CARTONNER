@@ -5,7 +5,7 @@ from collections import defaultdict
 import pandas as pd
 from matplotlib import pyplot as plt
 
-ROOT = Path("/media/freya/kubuntu-data/PycharmProjects/CARTON/experiments/inference/v2/")
+ROOT = Path("/media/freya/kubuntu-data/PycharmProjects/CARTONNER/experiments/inference/v2/")
 assert ROOT.exists()
 
 SAVE_FOLDER = ROOT.joinpath("inference_plots")

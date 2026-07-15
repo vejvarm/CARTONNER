@@ -11,10 +11,11 @@ import torch
 from tqdm import tqdm
 
 from dataset import CSQADataset, collate_fn, prepad_tensors_with_start_tokens
-from model import CARTON
-from utils import Predictor, AverageMeter, MultiTaskAcc, MultiTaskAccTorchmetrics, MultiTaskRecTorchmetrics
+from model import build_model
+from utils import (AverageMeter, MultiTaskAccTorchmetrics, MultiTaskRecTorchmetrics,
+                   build_pad_dict, build_num_class_dict, build_targets_for_modules)
 
-from constants import DEVICE, LOGICAL_FORM, COREF, NER, INPUT, PREDICATE_POINTER, TYPE_POINTER, ROOT_PATH
+from constants import DEVICE, LOGICAL_FORM, COREF, NER, INPUT, PREDICATE_POINTER, TYPE_POINTER, ROOT_PATH, ENTITY_POINTER
 from args import get_parser
 
 parser = get_parser()
@@ -103,10 +104,10 @@ if __name__ == "__main__":
                                               collate_fn=partial(collate_fn, vocabs=vocabs, device=DEVICE))
     total_batches = (len(test_loader.dataset) + args.batch_size - 1) // args.batch_size
 
-    pad = {k: v.stoi["[PAD]"] for k, v in vocabs.items() if k != "id"}
-    num_classes = {k: len(v) for k, v in vocabs.items() if k != "id"}
-
-    model = CARTON(vocabs, DEVICE).to(DEVICE)
+    model = build_model(args.model_name, vocabs, DEVICE).to(DEVICE)
+    active_modules = model.output_modules
+    pad = build_pad_dict(vocabs, active_modules)
+    num_classes = build_num_class_dict(vocabs, active_modules)
     print(f"=> loading checkpoint '{args.model_path}'")
     checkpoint = torch.load(f'{ROOT_PATH}/{args.model_path}', encoding='latin1', map_location=DEVICE)
     args.start_epoch = checkpoint['epoch']
@@ -115,20 +116,17 @@ if __name__ == "__main__":
     print(f"=> loaded checkpoint '{args.model_path}' (epoch {checkpoint['epoch']})")
 
     # ACCURACY Metric
-    # for !we use 'micro' to NOT bloat up classes, which don't have much samples (that would be useful for training)
-    acc_modules = [LOGICAL_FORM, NER, COREF, PREDICATE_POINTER, TYPE_POINTER]
+    acc_modules = [mn for mn in active_modules if mn != ENTITY_POINTER]
     acc_averaging_types = {mn: 'micro' for mn in acc_modules}
     acc_calculator = MultiTaskAccTorchmetrics(num_classes, pads=pad, device=DEVICE,
                                               averaging_types=acc_averaging_types, module_names=acc_modules)
     accuracies = {mn: AverageMeter() for mn in acc_modules}
 
-    # RECALL Metric (Macro averaged) (except NER)
-    # TODO: FIX >>> !this is a HACK, we omit NER as we do not have enough GPU memory to calculate macro averaged recall for NER vocab
-    recall_modules = [LOGICAL_FORM, COREF, PREDICATE_POINTER, TYPE_POINTER]
-    # TODO: <<< FIX
+    # RECALL Metric (Macro averaged) (except NER to save memory)
+    recall_modules = [mn for mn in active_modules if mn != NER]
     recall_averaging_types = {mn: 'macro' for mn in recall_modules}
     rec_calculator = MultiTaskRecTorchmetrics(num_classes, pads=pad, device=DEVICE,
-                                              averaging_types=recall_averaging_types, module_names=recall_modules)
+                                              averaging_types=recall_averaging_types, module_names=recall_modules) if recall_modules else None
     recalls = {mn: AverageMeter() for mn in recall_modules}
 
     with torch.no_grad():
@@ -141,29 +139,33 @@ if __name__ == "__main__":
                 logical_form, predicate_t, type_t = prepad_tensors_with_start_tokens(batch, vocabs, device=DEVICE)
 
                 # compute output
-                output = model(batch.input, logical_form[:, :-1])  # TODO: we should feed one lf token at a time
+                decoder_input = logical_form[:, :-1]
+                if getattr(model, "requires_entity_pointer", False):
+                    output = model(batch.input, decoder_input, batch.entity_pointer)  # TODO: we should feed one lf token at a time
+                else:
+                    output = model(batch.input, decoder_input)
 
-                target = {
-                    LOGICAL_FORM: logical_form[:, 1:].contiguous().view(-1),
-                    NER: batch.ner.contiguous().view(-1),
-                    COREF: batch.coref.contiguous().view(-1),
-                    PREDICATE_POINTER: predicate_t[:, 1:].contiguous().view(-1),
-                    TYPE_POINTER: type_t[:, 1:].contiguous().view(-1),
-                }
+                target = build_targets_for_modules(batch, helper_dict['test'], vocabs, logical_form, predicate_t,
+                                                   type_t, active_modules, device=DEVICE)
 
-                accs = acc_calculator(output, target)
-                for name, meter in accuracies.items():
-                    meter.update(accs[name])
+                if acc_modules:
+                    accs = acc_calculator(output, target)
+                    for name, meter in accuracies.items():
+                        meter.update(accs[name])
 
-                recs = rec_calculator(output, target)
-                for name, meter in recalls.items():
-                    meter.update(recs[name])
+                if rec_calculator is not None:
+                    recs = rec_calculator(output, target)
+                    for name, meter in recalls.items():
+                        meter.update(recs[name])
 
-                pbar.set_postfix({'lf': f"{accuracies[LOGICAL_FORM].avg:.4f}|{recalls[LOGICAL_FORM].avg:.4f}",
-                                  'ner': f"{accuracies[NER].avg:.4f}|-",  # TODO: <<< fix NER
-                                  'coref': f"{accuracies[COREF].avg:.4f}|{recalls[COREF].avg:.4f}",
-                                  'pp': f"{accuracies[PREDICATE_POINTER].avg:.4f}|{recalls[PREDICATE_POINTER].avg:.4f}",
-                                  'tp': f"{accuracies[TYPE_POINTER].avg:.4f}|{recalls[TYPE_POINTER].avg:.4f}"})
+                postfix = {}
+                for mn in acc_modules:
+                    acc_val = accuracies[mn].avg
+                    if mn in recalls:
+                        postfix[mn] = f"{acc_val:.4f}|{recalls[mn].avg:.4f}"
+                    else:
+                        postfix[mn] = f"{acc_val:.4f}|-"
+                pbar.set_postfix(postfix)
                 pbar.update(1)
 
                 # break
@@ -191,4 +193,3 @@ tp:  tensor([[0, 0, 0, 0, 8]], device='cuda:0')
 ep: tensor([[1, 0, 105, 25, 107701]], device='cuda:0') ... # NOTE:  unused
 
 """
-

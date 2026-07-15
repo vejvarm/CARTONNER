@@ -1,6 +1,7 @@
 import argparse
+import os
 
-from constants import ElasticIndices, Task, KGType, InferencePartition, QuestionTypes, Passwords, MODEL_NAME
+from constants import ElasticIndices, Task, KGType, InferencePartition, QuestionTypes, MODEL_NAME
 
 
 def get_parser():
@@ -11,6 +12,7 @@ def get_parser():
     parser.add_argument('--no-cuda', action='store_true')
     parser.add_argument('--cuda-device', default=0, type=int)
     parser.add_argument('--name', default="", type=str)
+    parser.add_argument('--model-name', default=MODEL_NAME.lower(), choices=["carton", "cartonner"], type=str)
 
     # data
     parser.add_argument('--data-path', default='data/final/csqa')
@@ -22,6 +24,7 @@ def get_parser():
     parser.add_argument('--ent_dict_path', default="knowledge_graph/items_wikidata_n.json")
     parser.add_argument('--rel_dict_path', default="knowledge_graph/index_rel_dict.json")
     parser.add_argument('--kg_type', default=KGType.ELASTICSEARCH.value, choices=[tp.value for tp in KGType])
+    parser.add_argument('--entity-embedding-path', default='knowledge_graph/entity_embeddings.jsonl', type=str)
 
     # experiments
     parser.add_argument('--snapshots', default='experiments/snapshots', type=str)
@@ -79,7 +82,7 @@ def get_parser():
     parser.add_argument('--elastic_host', default='https://localhost:9200')
     parser.add_argument('--elastic_certs', default='./knowledge_graph/certs/http_ca.crt')
     parser.add_argument('--elastic_user', default='elastic')
-    parser.add_argument('--elastic_password', default=Passwords.FREYA.value, choices=[pw.value for pw in Passwords])
+    parser.add_argument('--elastic_password', default=os.environ.get('ELASTIC_PASSWORD', ''))
 
     # production related
     parser.add_argument('--production', action='store_true', help='production with unknown KG.')

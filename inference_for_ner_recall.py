@@ -10,9 +10,10 @@ from torch.utils.data import DataLoader
 import torch
 from tqdm import tqdm
 
-from dataset import CSQADataset, collate_fn
-from model import CARTON
-from utils import Predictor, AverageMeter, MultiTaskAcc, MultiTaskAccTorchmetrics, MultiTaskRecTorchmetrics
+from dataset import CSQADataset, collate_fn, prepad_tensors_with_start_tokens
+from model import build_model
+from utils import (AverageMeter, MultiTaskRecTorchmetrics, build_pad_dict, build_num_class_dict,
+                   build_targets_for_modules)
 
 from constants import DEVICE, LOGICAL_FORM, COREF, NER, INPUT, PREDICATE_POINTER, TYPE_POINTER, ROOT_PATH
 from args import get_parser
@@ -43,6 +44,8 @@ def save_meter_to_file(meter_dict: dict[str: AverageMeter], path_to_file: pathli
 if __name__ == "__main__":
     save_path = ROOT_PATH.joinpath(args.path_inference).joinpath(args.name)
     print(f"results will be saved to `{save_path}`.")
+    if args.model_name != "cartonner":
+        raise ValueError("NER recall evaluation is only supported for the CARTONNER architecture.")
 
     # load data
     dataset = CSQADataset(args, splits=('test', ))  # assuming we already have the correct vocab cache from all splits!
@@ -55,10 +58,14 @@ if __name__ == "__main__":
                                               collate_fn=partial(collate_fn, vocabs=vocabs, device=DEVICE))
     total_batches = (len(test_loader.dataset) + args.batch_size - 1) // args.batch_size
 
-    pad = {k: v.stoi["[PAD]"] for k, v in vocabs.items() if k != "id"}
-    num_classes = {k: len(v) for k, v in vocabs.items() if k != "id"}
+    model = build_model(args.model_name, vocabs, DEVICE).to(DEVICE)
+    active_modules = model.output_modules
+    if NER not in active_modules:
+        raise ValueError("Selected model does not output NER predictions.")
+    recall_modules = [NER]
+    pad = build_pad_dict(vocabs, recall_modules)
+    num_classes = build_num_class_dict(vocabs, recall_modules)
 
-    model = CARTON(vocabs, DEVICE).to(DEVICE)
     print(f"=> loading checkpoint '{args.model_path}'")
     checkpoint = torch.load(f'{ROOT_PATH}/{args.model_path}', encoding='latin1', map_location=DEVICE)
     args.start_epoch = checkpoint['epoch']
@@ -67,7 +74,6 @@ if __name__ == "__main__":
 
     # RECALL Metric (Macro averaged) (except NER)
     # !this is a HACK, we only calculate NER here on the CPU, because it does not fit on GPU
-    recall_modules = [NER]
     recall_averaging_types = {mn: 'macro' for mn in recall_modules}
     rec_calculator = MultiTaskRecTorchmetrics(num_classes, pads=pad, device='cpu',
                                               averaging_types=recall_averaging_types, module_names=recall_modules)
@@ -80,18 +86,16 @@ if __name__ == "__main__":
                 Using model to do inference
                 """
 
+                logical_form, predicate_t, type_t = prepad_tensors_with_start_tokens(batch, vocabs, device=DEVICE)
+                decoder_input = logical_form[:, :-1]
+
                 # compute output
-                output = model(batch.input, batch.logical_form[:, :-1])
+                output = model(batch.input, decoder_input)
 
-                target = {
-                    LOGICAL_FORM: batch.logical_form[:, 1:].contiguous().view(-1),
-                    NER: batch.ner.contiguous().view(-1),
-                    COREF: batch.coref.contiguous().view(-1),
-                    PREDICATE_POINTER: batch.predicate_pointer[:, 1:].contiguous().view(-1),
-                    TYPE_POINTER: batch.type_pointer[:, 1:].contiguous().view(-1),
-                }
+                target = build_targets_for_modules(batch, helper_dict['test'], vocabs, logical_form, predicate_t,
+                                                   type_t, recall_modules, device=DEVICE)
 
-                recs = rec_calculator({k: v.detach().cpu() for k, v in output.items()},
+                recs = rec_calculator({k: v.detach().cpu() for k, v in output.items() if k in recall_modules},
                                       {k: v.detach().cpu() for k, v in target.items()})
                 for name, meter in recalls.items():
                     meter.update(recs[name])

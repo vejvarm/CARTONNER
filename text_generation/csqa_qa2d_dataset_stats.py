@@ -184,7 +184,7 @@ def write_csv_file(stats, splits: list, output_file: Optional[str] = None, key_t
 
 
 def main():
-    dataset_folder = pathlib.Path("/media/freya/kubuntu-data/datasets/csqa/CARTON/data/original_simple_direct_csqa/")
+    dataset_folder = pathlib.Path("/media/freya/kubuntu-data/datasets/csqa/CARTONNER/data/original_simple_direct_csqa/")
     results_folder = dataset_folder.joinpath("stats")
     splits = ["val", "test", "train"]
     figsize = (8, 4.5)

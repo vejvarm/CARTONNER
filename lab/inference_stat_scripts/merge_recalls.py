@@ -10,7 +10,7 @@ def load_data(pth: Path, ignore=("average", )) -> (dict, dict):
 
 
 if __name__ == "__main__":
-    source_folders = Path("/media/freya/kubuntu-data/PycharmProjects/CARTON/experiments/inference/v2").glob("*")
+    source_folders = Path("/media/freya/kubuntu-data/PycharmProjects/CARTONNER/experiments/inference/v2").glob("*")
 
     for fldr in source_folders:
         if not fldr.is_dir():

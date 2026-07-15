@@ -2,7 +2,7 @@
 # made to work for LASAGNE and CARTONwNER
 
 # delete all elasticsearch indices:
-# curl -X DELETE --cacert ~/PycharmProjects/CARTON/knowledge_graph/certs/http_ca.crt -u elastic 'https://localhost:9200/csqa_wikidata'
+# curl -X DELETE --cacert ~/PycharmProjects/CARTONNER/knowledge_graph/certs/http_ca.crt -u elastic 'https://localhost:9200/csqa_wikidata'
 import time
 import logging
 
